@@ -149,6 +149,75 @@ def test_patchright_flag_reports_install_hint_when_missing(capsys):
     assert "optional 'patchright' dependency" in capsys.readouterr().err
 
 
+def _fake_response(status, headers=None):
+    response = requests.Response()
+    response.status_code = status
+    response.headers = requests.structures.CaseInsensitiveDict(headers or {})
+    response._content = b""
+    return response
+
+
+def test_patchright_session_solves_challenge_on_new_host_and_retries():
+    from wikiteam3.utils.patchright_session import PatchrightSession
+
+    with patch("wikiteam3.utils.patchright_session._load_patchright", return_value=(None, Exception, Exception)):
+        session = PatchrightSession(retries=0)
+    session.headers["User-Agent"] = "wikiteam3-test"
+
+    challenge = _fake_response(403, {"cf-mitigated": "challenge"})
+    ok = _fake_response(200, {"Content-Type": "image/png"})
+    url = "https://media.example.org/image.png"
+    with patch.object(session, "_fetch", side_effect=[challenge, ok]) as fetch, \
+            patch.object(session, "render_html") as render_html:
+        response = session.get(url)
+
+    assert response.status_code == 200
+    render_html.assert_called_once_with(url, browser_user_agent=True)
+    assert fetch.call_count == 2
+    # The first request keeps the configured User-Agent; the retry uses the browser's own.
+    assert fetch.call_args_list[0].kwargs["headers"]["User-Agent"] == "wikiteam3-test"
+    assert "User-Agent" not in fetch.call_args_list[1].kwargs["headers"]
+
+
+def test_patchright_session_remembers_cleared_host():
+    from wikiteam3.utils.patchright_session import PatchrightSession
+
+    with patch("wikiteam3.utils.patchright_session._load_patchright", return_value=(None, Exception, Exception)):
+        session = PatchrightSession(retries=0)
+    session.headers["User-Agent"] = "wikiteam3-test"
+
+    challenge = _fake_response(403, {"cf-mitigated": " Challenge "})
+    ok = _fake_response(200, {"Content-Type": "image/png"})
+    with patch.object(session, "_fetch", side_effect=[challenge, ok, ok, ok]) as fetch, \
+            patch.object(session, "render_html") as render_html:
+        assert session.get("https://Media.example.org/a.png").status_code == 200
+        assert session.get("https://media.example.org/b.png").status_code == 200
+        assert session.get("https://wiki.example.org/w/api.php").status_code == 200
+
+    render_html.assert_called_once()
+    assert fetch.call_count == 4
+    # Second request to the cleared host: Chrome's UA on the first fetch, no new challenge.
+    assert "User-Agent" not in fetch.call_args_list[2].kwargs["headers"]
+    # Other hosts keep the configured User-Agent.
+    assert fetch.call_args_list[3].kwargs["headers"]["User-Agent"] == "wikiteam3-test"
+
+
+def test_patchright_session_solves_challenge_only_once_per_request():
+    from wikiteam3.utils.patchright_session import PatchrightSession
+
+    with patch("wikiteam3.utils.patchright_session._load_patchright", return_value=(None, Exception, Exception)):
+        session = PatchrightSession(retries=0)
+
+    challenge = _fake_response(403, {"cf-mitigated": "challenge"})
+    with patch.object(session, "_fetch", side_effect=[challenge, challenge]) as fetch, \
+            patch.object(session, "render_html") as render_html:
+        response = session.get("https://media.example.org/image.png")
+
+    assert response.status_code == 403
+    render_html.assert_called_once()
+    assert fetch.call_count == 2
+
+
 def test_avoid_robots_uses_patchright_session():
     config = Config(api="http://example.com/w/api.php")
     session = MagicMock()

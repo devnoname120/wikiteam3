@@ -122,6 +122,9 @@ class PatchrightSession(requests.Session):
         self.verbose = verbose
         self.random_user_agent = random_user_agent
         self._retry_enabled = True
+        # Hosts whose Cloudflare clearance was obtained in the browser: requests to them
+        # send Chrome's own User-Agent, which the clearance cookie is bound to.
+        self._browser_ua_hosts: set[str] = set()
         self._resources = ExitStack()
         self._playwright = None
         self._browser_ctx = None
@@ -148,10 +151,6 @@ class PatchrightSession(requests.Session):
         browser = self._playwright.chromium.launch(**launch_kwargs)
         self._resources.callback(browser.close)
 
-        user_agent = self.random_user_agent() if self.random_user_agent else self.headers.get("User-Agent")
-        if isinstance(user_agent, bytes):
-            user_agent = user_agent.decode("latin-1")
-
         extra_headers = {
             k: v.decode("latin-1") if isinstance(v, bytes) else str(v)
             for k, v in self.headers.items()
@@ -160,7 +159,6 @@ class PatchrightSession(requests.Session):
 
         context_kwargs = {
             "ignore_https_errors": not bool(self.verify),
-            "user_agent": user_agent,
             "extra_http_headers": extra_headers,
         }
         if isinstance(self.auth, tuple) and len(self.auth) == 2:
@@ -169,6 +167,9 @@ class PatchrightSession(requests.Session):
                 "password": str(self.auth[1]),
             }
 
+        # The browser keeps Chrome's own User-Agent: Cloudflare only honours a clearance
+        # cookie for requests whose User-Agent matches the browser that solved the challenge.
+        # Plain requests still send the session's User-Agent header (see send()).
         context = browser.new_context(**context_kwargs)
         self._resources.callback(context.close)
 
@@ -202,12 +203,17 @@ class PatchrightSession(requests.Session):
         finally:
             cdp.detach()
 
-    def render_html(self, url: str, *, timeout: float = 30) -> Optional[str]:
-        """Navigate the reused background tab to solve JS/Cloudflare challenges."""
+    def render_html(self, url: str, *, timeout: float = 30, browser_user_agent: bool = False) -> Optional[str]:
+        """Navigate the reused background tab to solve JS/Cloudflare challenges.
+
+        With browser_user_agent, the tab uses Chrome's own User-Agent even if a random one is configured.
+        """
         # Initialize browser/page outside the error handler so launch/install errors surface directly.
         page = self._ensure_page()
-        if self.random_user_agent:
+        if self.random_user_agent and not browser_user_agent:
             page.set_extra_http_headers({"User-Agent": self.random_user_agent()})
+        elif self.random_user_agent:
+            page.set_extra_http_headers({})
         deadline = time.monotonic() + timeout
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
@@ -292,6 +298,17 @@ class PatchrightSession(requests.Session):
                 raise requests.exceptions.ContentDecodingError(message, request=request) from None
             raise requests.exceptions.ConnectionError(message, request=request) from None
 
+    @staticmethod
+    def _is_challenge(response: requests.Response) -> bool:
+        return (
+            response.status_code == 403
+            and (response.headers.get("cf-mitigated") or "").strip().lower() == "challenge"
+        )
+
+    @staticmethod
+    def _without_user_agent(headers: dict[str, str]) -> dict[str, str]:
+        return {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+
     def send(self, request: requests.PreparedRequest, **kwargs) -> requests.Response:
         allow_redirects = kwargs.get("allow_redirects", True)
         timeout_ms = _timeout_to_ms(kwargs.get("timeout"))
@@ -302,6 +319,9 @@ class PatchrightSession(requests.Session):
             for k, v in request.headers.items()
             if k.lower() not in _STRIPPED_REQUEST_HEADERS
         }
+        host = urlsplit(request.url).netloc.lower()
+        if host in self._browser_ua_hosts:
+            headers = self._without_user_agent(headers)
 
         body = request.body
         if isinstance(body, str):
@@ -311,6 +331,7 @@ class PatchrightSession(requests.Session):
 
         retries = self.retries if self._retry_enabled else 0
         attempt = 0
+        challenge_solved = False
         while True:
             try:
                 response = self._fetch(
@@ -328,6 +349,16 @@ class PatchrightSession(requests.Session):
                 if "aborted" in str(error) or "ECONNRESET" in str(error):
                     headers["Accept-Encoding"] = "identity"
             else:
+                if self._is_challenge(response) and not challenge_solved:
+                    # A challenge on a host the browser has not cleared yet (e.g. a separate
+                    # media CDN such as static.wikia.nocookie.net), or whose clearance expired:
+                    # solve it once in the browser tab, then repeat the request with Chrome's
+                    # own User-Agent. Later requests to this host send that UA up front.
+                    challenge_solved = True
+                    self.render_html(request.url, browser_user_agent=True)
+                    self._browser_ua_hosts.add(host)
+                    headers = self._without_user_agent(headers)
+                    continue
                 if not self._retry_enabled or response.status_code not in _RETRYABLE_STATUS_CODES:
                     return dispatch_hook("response", request.hooks, response, **kwargs)
                 failure = requests.exceptions.RetryError(
